@@ -79,6 +79,7 @@
       <button id="joinBtn" class="secondary">Войти</button>
     </div>
     <p id="entryError" class="error" role="alert"></p>
+    <p id="socketStatus" class="error" style="color:#929baa">Сервер: подключение...</p>
   </div>
 
   <div id="roomView" class="room-box hidden">
@@ -88,7 +89,7 @@
         <strong id="activeCode">------</strong>
         <button id="copyCode" class="secondary">Копировать</button>
       </div>
-      <div id="participantCount" class="status">1 участник</div>
+      <div id="participantCount" class="status">1 участник · ICE: new</div>
     </div>
 
     <div class="video-grid" id="videoGrid">
@@ -158,12 +159,14 @@
   <script src="/socket.io/socket.io.js"></script>
   <script>
     const $ = id => document.getElementById(id);
-    const socket = io();
+    const socket = io({ transports: ["websocket", "polling"] });
     const rtcConfig = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }] };
 
     let room = null, localStream = null, sessionSalt = "";
     let micOn = true, cameraOn = false;
-    let peerId = null, pc = null;
+    let peerId = null, pc = null, makingOffer = false;
+    let pendingCandidates = [];
+    let lastUsers = [];
     const objectUrls = [];
 
     function toast(message) {
@@ -176,12 +179,20 @@
       $("entryError").textContent = message || "";
     }
 
-    function randomSalt() {
-      const chars = "ABCDEF0123456789";
-      let out = "";
-      for (let i = 0; i < 12; i++) out += chars[Math.floor(Math.random() * chars.length)];
-      return out;
+    function updateStatusLine() {
+      const count = Math.max(1, lastUsers.length);
+      const ice = pc ? pc.iceConnectionState : "idle";
+      $("participantCount").textContent = `${count === 1 ? "1 участник" : count + " участника"} · ICE: ${ice}`;
     }
+
+    socket.on("connect", () => {
+      $("socketStatus").style.color = "#9ee3b8";
+      $("socketStatus").textContent = "Сервер: подключено";
+    });
+    socket.on("disconnect", () => {
+      $("socketStatus").style.color = "#ff9292";
+      $("socketStatus").textContent = "Сервер: отключено";
+    });
 
     function formatSize(bytes) {
       if (bytes < 1024) return bytes + " Б";
@@ -208,62 +219,34 @@
       objectUrls.push(url);
       const el = document.createElement("div");
       el.className = "msg " + type;
-
       if (file.type.startsWith("image/")) {
         const img = document.createElement("img");
-        img.src = url;
-        img.alt = file.name;
-        el.appendChild(img);
+        img.src = url; img.alt = file.name; el.appendChild(img);
       } else if (file.type.startsWith("video/")) {
         const vid = document.createElement("video");
-        vid.src = url;
-        vid.controls = true;
-        el.appendChild(vid);
+        vid.src = url; vid.controls = true; el.appendChild(vid);
       } else if (file.type.startsWith("audio/")) {
         const aud = document.createElement("audio");
-        aud.src = url;
-        aud.controls = true;
-        el.appendChild(aud);
+        aud.src = url; aud.controls = true; el.appendChild(aud);
       }
-
       const link = document.createElement("a");
-      link.className = "file-link";
-      link.href = url;
-      link.download = file.name;
-      link.textContent = file.name;
-
+      link.className = "file-link"; link.href = url; link.download = file.name; link.textContent = file.name;
       const meta = document.createElement("div");
-      meta.className = "file-meta";
-      meta.textContent = formatSize(file.size);
-
+      meta.className = "file-meta"; meta.textContent = formatSize(file.size);
       el.append(link, meta);
       $("chatMessages").appendChild(el);
       $("chatMessages").scrollTop = $("chatMessages").scrollHeight;
     }
 
-    async function computeFingerprint(code, salt) {
-      const input = `${code}:${salt}`;
+    async function refreshCryptoKey() {
+      if (!room || !sessionSalt) return;
+      const input = `${room}:${sessionSalt}`;
       if (window.crypto?.subtle) {
         const bytes = new TextEncoder().encode(input);
         const digest = await crypto.subtle.digest("SHA-256", bytes);
-        return [...new Uint8Array(digest)]
-          .slice(0, 8)
-          .map(b => b.toString(16).padStart(2, "0").toUpperCase())
-          .join(":");
+        const fp = [...new Uint8Array(digest)].slice(0, 8).map(b => b.toString(16).padStart(2, "0").toUpperCase()).join(":");
+        $("cryptoKey").textContent = `КЛЮЧ: ${fp}`;
       }
-      return input.split("").reduce((a, c) => ((a << 5) - a + c.charCodeAt(0)) | 0, 0).toString(16).toUpperCase();
-    }
-
-    async function refreshCryptoKey() {
-      if (!room) return;
-      if (!sessionSalt) sessionSalt = randomSalt();
-      const fp = await computeFingerprint(room, sessionSalt);
-      $("cryptoKey").textContent = `КЛЮЧ: ${fp}`;
-    }
-
-    function updateParticipantCount(users = []) {
-      const count = Math.max(1, users.length);
-      $("participantCount").textContent = count === 1 ? "1 участник" : `${count} участника`;
     }
 
     function setRemoteVisible(visible, name = "Участник") {
@@ -273,33 +256,45 @@
     }
 
     function closePeer() {
-      if (pc) {
-        pc.close();
-        pc = null;
-      }
-      peerId = null;
+      if (pc) { pc.close(); pc = null; }
+      peerId = null; makingOffer = false; pendingCandidates = [];
       $("remoteVideo").srcObject = null;
       $("remotePlaceholder").classList.remove("hidden");
       $("remoteStatus").textContent = "Камера выкл.";
       setRemoteVisible(false);
+      updateStatusLine();
+    }
+
+    async function sendOffer(targetId) {
+      if (!pc || makingOffer) return;
+      makingOffer = true;
+      try {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        socket.emit("call:signal", { to: targetId, signal: { sdp: pc.localDescription } });
+      } finally {
+        makingOffer = false;
+      }
     }
 
     async function ensurePeer(targetId, isOfferer) {
       peerId = targetId;
-      if (pc) return pc;
+      if (pc) {
+        if (isOfferer) await sendOffer(targetId);
+        return pc;
+      }
 
       pc = new RTCPeerConnection(rtcConfig);
       if (localStream) {
         localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
       }
 
-      pc.ontrack = event => {
-        const [stream] = event.streams;
-        if (stream) {
-          $("remoteVideo").srcObject = stream;
-          const hasVideo = stream.getVideoTracks().some(t => t.enabled);
-          $("remotePlaceholder").classList.toggle("hidden", hasVideo);
-        }
+      pc.ontrack = async event => {
+        const stream = event.streams[0] || new MediaStream([event.track]);
+        $("remoteVideo").srcObject = stream;
+        try { await $("remoteVideo").play(); } catch {}
+        const hasVideo = stream.getVideoTracks().some(t => t.enabled && t.readyState === "live");
+        $("remotePlaceholder").classList.toggle("hidden", hasVideo);
       };
 
       pc.onicecandidate = event => {
@@ -308,54 +303,51 @@
         }
       };
 
-      pc.onconnectionstatechange = () => {
-        if (pc && (pc.connectionState === "failed" || pc.connectionState === "disconnected")) {
-          closePeer();
+      pc.oniceconnectionstatechange = () => {
+        updateStatusLine();
+        if (pc?.iceConnectionState === "failed") {
+          addChatMessage("P2P связь не прошла (нужен TURN сервер для разных сетей)", "sys");
         }
       };
 
-      if (isOfferer) {
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        socket.emit("call:signal", { to: targetId, signal: { sdp: pc.localDescription } });
-      }
+      pc.onnegotiationneeded = async () => {
+        if (peerId) await sendOffer(peerId);
+      };
+
+      if (isOfferer) await sendOffer(targetId);
+      updateStatusLine();
       return pc;
     }
 
-    async function startMedia({ audio = true, video = false } = {}) {
+    async function startMedia({ video = false } = {}) {
       if (!navigator.mediaDevices?.getUserMedia) {
-        $("callHint").textContent = "Камера и микрофон доступны только по HTTPS или localhost.";
+        $("callHint").textContent = "Камера и микрофон доступны только по HTTPS.";
         return null;
       }
 
       if (!localStream) {
         try {
-          localStream = await navigator.mediaDevices.getUserMedia({
-            audio: true,
-            video: { width: { ideal: 1280 }, height: { ideal: 720 } }
-          });
+          localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
           localStream.getAudioTracks().forEach(t => t.enabled = micOn);
           localStream.getVideoTracks().forEach(t => t.enabled = cameraOn);
           $("localVideo").srcObject = localStream;
           if (pc) {
             localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
+            if (peerId) await sendOffer(peerId);
           }
         } catch {
           $("callHint").textContent = "Разрешите доступ к камере и микрофону в браузере.";
           return null;
         }
-      }
-
-      if (video && localStream.getVideoTracks().length === 0) {
+      } else if (video && localStream.getVideoTracks().length === 0) {
         try {
-          const vidStream = await navigator.mediaDevices.getUserMedia({
-            video: { width: { ideal: 1280 }, height: { ideal: 720 } }
-          });
+          const vidStream = await navigator.mediaDevices.getUserMedia({ video: true });
           vidStream.getVideoTracks().forEach(t => {
             localStream.addTrack(t);
             if (pc) pc.addTrack(t, localStream);
           });
           $("localVideo").srcObject = localStream;
+          if (pc && peerId) await sendOffer(peerId);
         } catch {
           $("callHint").textContent = "Доступ к камере не предоставлен.";
           return null;
@@ -369,18 +361,14 @@
     }
 
     async function enterRoom(code, users = []) {
-      room = code;
-      sessionSalt = code;
+      room = code; sessionSalt = code; lastUsers = users;
       showError("");
       $("activeCode").textContent = room;
       $("welcome").classList.add("hidden");
       $("roomView").classList.remove("hidden");
-      $("cameraBtn").classList.toggle("off", !cameraOn);
-      $("cameraBtn").textContent = cameraOn ? "Камера" : "Камера выкл.";
-      $("localPlaceholder").classList.toggle("hidden", cameraOn);
       clearUploads();
       $("chatMessages").innerHTML = '<div class="msg sys">Комната открыта. Выберите быстрый ответ, напишите сообщение или загрузите файл.</div>';
-      updateParticipantCount(users);
+      updateStatusLine();
       await refreshCryptoKey();
 
       const other = users.find(u => u.id !== socket.id);
@@ -393,7 +381,6 @@
     }
 
     $("createBtn").addEventListener("click", () => {
-      showError("");
       socket.emit("room:create", { name: "Участник" }, res => {
         if (!res?.ok) return showError(res?.error || "Не удалось создать комнату.");
         enterRoom(res.code, res.users);
@@ -403,7 +390,6 @@
     $("joinBtn").addEventListener("click", () => {
       const code = $("roomCode").value.trim().toUpperCase();
       if (!/^[A-F0-9]{6}$/.test(code)) return showError("Введите 6-значный код комнаты.");
-      showError("");
       socket.emit("room:join", { code, name: "Участник" }, res => {
         if (!res?.ok) return showError(res?.error || "Не удалось войти в комнату.");
         enterRoom(res.code, res.users);
@@ -415,32 +401,22 @@
     });
 
     $("copyCode").addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(room);
-        toast("Код скопирован");
-      } catch {
-        toast("Код: " + room);
-      }
+      try { await navigator.clipboard.writeText(room); toast("Код скопирован"); }
+      catch { toast("Код: " + room); }
     });
 
-    $("attachBtn").addEventListener("click", () => {
-      if (!room) return;
-      $("fileInput").click();
-    });
-
+    $("attachBtn").addEventListener("click", () => room && $("fileInput").click());
     $("fileInput").addEventListener("change", e => {
       const files = [...(e.target.files || [])];
       if (!files.length || !room) return;
       files.forEach(file => addFileMessage(file, "mine"));
       $("uploadStatus").textContent = `Загружено: ${files.length}`;
-      toast(files.length === 1 ? "Файл загружен" : `Загружено файлов: ${files.length}`);
       e.target.value = "";
     });
 
     $("quickReplies").addEventListener("click", e => {
       const btn = e.target.closest(".quick-btn");
-      if (!btn || !room) return;
-      socket.emit("chat:message", { text: btn.dataset.text });
+      if (btn && room) socket.emit("chat:message", { text: btn.dataset.text });
     });
 
     $("chatForm").addEventListener("submit", e => {
@@ -452,8 +428,8 @@
     });
 
     $("micBtn").addEventListener("click", async () => {
-      await startMedia({ audio: true, video: false });
-      if (!localStream || localStream.getAudioTracks().length === 0) return toast("Нет доступа к микрофону");
+      await startMedia({ video: false });
+      if (!localStream?.getAudioTracks().length) return toast("Нет доступа к микрофону");
       micOn = !micOn;
       localStream.getAudioTracks().forEach(t => t.enabled = micOn);
       $("micBtn").classList.toggle("off", !micOn);
@@ -462,10 +438,10 @@
     });
 
     $("cameraBtn").addEventListener("click", async () => {
-      const nextState = !cameraOn;
-      cameraOn = nextState;
-      await startMedia({ audio: false, video: nextState });
-      if (!localStream || localStream.getVideoTracks().length === 0) {
+      const next = !cameraOn;
+      cameraOn = next;
+      await startMedia({ video: next });
+      if (!localStream?.getVideoTracks().length) {
         cameraOn = false;
         $("cameraBtn").classList.add("off");
         $("cameraBtn").textContent = "Камера выкл.";
@@ -476,53 +452,32 @@
       $("cameraBtn").classList.toggle("off", !cameraOn);
       $("cameraBtn").textContent = cameraOn ? "Камера" : "Камера выкл.";
       $("localPlaceholder").classList.toggle("hidden", !cameraOn);
-      $("callHint").textContent = cameraOn ? "Камера включена." : "Камера выключена.";
       socket.emit("call:media", { audio: micOn, video: cameraOn });
     });
 
     $("leaveBtn").addEventListener("click", () => {
       socket.emit("room:leave");
       closePeer();
-      if (localStream) {
-        localStream.getTracks().forEach(t => t.stop());
-        localStream = null;
-      }
+      if (localStream) { localStream.getTracks().forEach(t => t.stop()); localStream = null; }
       clearUploads();
-      room = null;
-      sessionSalt = "";
-      micOn = true;
-      cameraOn = false;
-      $("cryptoKey").textContent = "КЛЮЧ: --------";
+      room = null; sessionSalt = ""; lastUsers = []; micOn = true; cameraOn = false;
       $("localVideo").srcObject = null;
-      $("localPlaceholder").classList.remove("hidden");
-      $("micBtn").classList.remove("off");
-      $("micBtn").textContent = "Микрофон";
-      $("cameraBtn").classList.add("off");
-      $("cameraBtn").textContent = "Камера выкл.";
-      $("callHint").textContent = "Камера выключена. Нажмите «Камера выкл.», чтобы включить.";
       $("roomView").classList.add("hidden");
       $("welcome").classList.remove("hidden");
-      $("roomCode").value = "";
     });
 
-    socket.on("room:users", users => updateParticipantCount(users));
-
+    socket.on("room:users", users => { lastUsers = users; updateStatusLine(); });
     socket.on("room:peer-joined", async ({ id, name }) => {
       if (!room) return;
       setRemoteVisible(true, name || "Участник");
       addChatMessage(`${name || "Участник"} вошёл в комнату`, "sys");
       await ensurePeer(id, false);
     });
-
     socket.on("room:peer-left", ({ name }) => {
       closePeer();
       addChatMessage(`${name || "Участник"} вышел из комнаты`, "sys");
     });
-
-    socket.on("chat:message", ({ text, name }) => {
-      addChatMessage(text, "peer", name);
-    });
-
+    socket.on("chat:message", ({ text, name }) => addChatMessage(text, "peer", name));
     socket.on("call:media", ({ video }) => {
       $("remoteStatus").textContent = video ? "Камера вкл." : "Камера выкл.";
       $("remotePlaceholder").classList.toggle("hidden", !!video);
@@ -533,21 +488,21 @@
       const peer = await ensurePeer(from, false);
       if (signal.sdp) {
         await peer.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+        while (pendingCandidates.length) {
+          await peer.addIceCandidate(new RTCIceCandidate(pendingCandidates.shift())).catch(() => {});
+        }
         if (signal.sdp.type === "offer") {
           const answer = await peer.createAnswer();
           await peer.setLocalDescription(answer);
           socket.emit("call:signal", { to: from, signal: { sdp: peer.localDescription } });
         }
       } else if (signal.candidate) {
-        try {
-          await peer.addIceCandidate(new RTCIceCandidate(signal.candidate));
-        } catch {}
+        if (peer.remoteDescription?.type) {
+          await peer.addIceCandidate(new RTCIceCandidate(signal.candidate)).catch(() => {});
+        } else {
+          pendingCandidates.push(signal.candidate);
+        }
       }
-    });
-
-    window.addEventListener("beforeunload", () => {
-      if (localStream) localStream.getTracks().forEach(t => t.stop());
-      while (objectUrls.length) URL.revokeObjectURL(objectUrls.pop());
     });
   </script>
 </body>
